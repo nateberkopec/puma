@@ -508,6 +508,11 @@ module Puma
           next
         end
 
+        if vs.is_a?(String) && !illegal_header_value?(vs)
+          io_buffer.append key, colon, vs, line_ending
+          next
+        end
+
         ary = if vs.is_a?(::Array) && !vs.empty?
           vs
         elsif vs.respond_to?(:to_s) && !vs.to_s.empty?
