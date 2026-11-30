@@ -16,7 +16,15 @@ cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
-for app in hello many_long_headers realistic_response big_response; do
+apps=(hello many_long_headers realistic_response big_response)
+if [[ ${PUMA_VERIFY_HOLDOUT:-0} == 1 ]]; then apps+=(ci_select); fi
+for app in "${apps[@]}"; do
+  connections=4
+  headers=()
+  if [[ "$app" == ci_select ]]; then
+    connections=12
+    headers=(-H 'Body-Conf: c16')
+  fi
   for dir in "$stock" "$PWD"; do
     (cd "$dir" && exec bundle exec bin/puma -w 0 -t 4:4 -b tcp://127.0.0.1:0 "test/rackup/$app.ru") >"$work/server" 2>&1 &
     pid=$!
@@ -28,7 +36,7 @@ for app in hello many_long_headers realistic_response big_response; do
         exit 1
       fi
       url=$(awk '/Listening on http:\/\/127\.0\.0\.1:/ {print $NF; exit}' "$work/server")
-      if [[ -n "$url" ]] && curl -fsS --max-time 1 -D "$work/headers" -o "$work/body" "$url"; then break; fi
+      if [[ -n "$url" ]] && curl -fsS --max-time 1 -D "$work/headers" -o "$work/body" "${headers[@]}" "$url"; then break; fi
       sleep 0.1
     done
     case "$app" in
@@ -36,13 +44,14 @@ for app in hello many_long_headers realistic_response big_response; do
       many_long_headers) [[ $(grep -ic '^x-my-header-' "$work/headers") == 30 && $(<"$work/body") == 'Hello World' ]] ;;
       realistic_response) [[ $(wc -c <"$work/body") -eq 200000 && $(grep -ic '^x-my-header-' "$work/headers") == 25 ]] ;;
       big_response) [[ $(wc -c <"$work/body") -eq 1100000 ]] ;;
+      ci_select) [[ $(wc -c <"$work/body") -eq 16384 ]] && grep -iq '^transfer-encoding: chunked' "$work/headers" || exit 1 ;;
     esac
     urls+=("$url")
-    wrk -t2 -c4 -d1s "$url" >/dev/null
+    wrk -t2 -c"$connections" -d1s "${headers[@]}" "$url" >/dev/null
   done
   for pair in 0 1 2 3; do
     for side in "$((pair % 2))" "$((1 - pair % 2))"; do
-      wrk -t2 -c4 -d3s "${urls[$side]}" >"$work/wrk"
+      wrk -t2 -c"$connections" -d3s "${headers[@]}" "${urls[$side]}" >"$work/wrk"
       if grep -Eq 'Socket errors|Non-2xx or 3xx responses' "$work/wrk"; then
         tail "$work/wrk" >&2
         exit 1

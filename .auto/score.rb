@@ -8,6 +8,8 @@ indices = samples.group_by(&:first).transform_values do |rows|
   end.sort
   (ratios.fetch(1) + ratios.fetch(2)) / 2
 end
+holdout = indices.delete('ci_select')
+puts "METRIC holdout_chunked=#{holdout.round(3)}" if holdout
 score = Math.exp(indices.values.sum { |index| Math.log(index) } / indices.size)
 history = File.readlines('.auto/log.jsonl').map { |line| JSON.parse(line) }
 segment = history.drop(history.rindex { |run| run['type'] == 'config' } + 1)
