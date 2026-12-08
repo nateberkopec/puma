@@ -1,4 +1,5 @@
 #!/usr/bin/env ruby
+Encoding.default_external = Encoding::UTF_8
 require "open3"
 
 version, base = ARGV
@@ -22,6 +23,88 @@ check.("History.md", heading.nil? || heading.match?(/\A## \S+ \/ \d{4}-\d{2}-\d{
 if heading
   out, status = Open3.capture2e(File.join(__dir__, "release-notes"), version, "History.md")
   check.("History.md", status.success?, out.strip)
+end
+
+# History.md section format. Groups, in the only order they may appear.
+GROUPS = ["Security", "Features", "Security (Hardening)", "Bugfixes", "Performance", "Refactor", "Docs"].freeze
+FLOATING_GROUPS = ["Breaking changes"].freeze # first or last, minor and major releases only
+LINK_DEF = /\A\[#(\d+)\]:https:\/\/github\.com\/puma\/puma\/pull\/\1 +"PR by (.+), merged (\d{4}-\d{2}-\d{2})"\z/
+GHSA_LINK = /\[(GHSA(?:-[a-z0-9]{4}){3})\]\(https:\/\/github\.com\/puma\/puma\/security\/advisories\/\1\)/
+git = ->(*args) { out, status = Open3.capture2("git", *args, err: File::NULL); status.success? ? out : nil }
+
+history = File.read("History.md")
+section = history[/^## #{Regexp.escape(version)} \/[^\n]*\n(.*?)(?=^## )/m, 1]
+if section
+  check.("History.md", history[/^## .*$/] == heading, "The #{version} section must be the first section in the file")
+
+  groups = section.scan(/^\* (.+?)\s*$/).flatten
+  unknown = groups - GROUPS - FLOATING_GROUPS
+  check.("History.md", unknown.empty?, "Unknown groups #{unknown.inspect}; use #{(GROUPS + FLOATING_GROUPS).inspect}")
+  ordered = groups & GROUPS
+  check.("History.md", ordered == GROUPS & ordered, "Groups are #{ordered.inspect} but must be in the order #{(GROUPS & ordered).inspect}")
+  check.("History.md", groups.uniq == groups, "A group appears more than once")
+  floating = groups & FLOATING_GROUPS
+  check.("History.md", floating.empty? || patch == "0", "#{floating.inspect} is not allowed in a patch release")
+  check.("History.md", floating.all? { |g| [groups.first, groups.last].include?(g) }, "#{floating.inspect} goes first or last")
+
+  group = nil
+  cited = []
+  section.each_line(chomp: true) do |line|
+    group = $1 if line =~ /^\* (.+?)\s*$/
+    next unless line.start_with?("  * ")
+    refs = line.scan(/\[#(\d+)\]/).flatten
+    cited.concat(refs)
+    ghsa = line.match?(GHSA_LINK)
+    check.("History.md", refs.any? || ghsa, "Line cites no [#NNNN] or GHSA link: #{line.strip}")
+    check.("History.md", ghsa, "A `* Security` line cites its GHSA as a full link; hardening without an advisory goes in `* Security (Hardening)`: #{line.strip}") if group == "Security"
+    check.("History.md", !ghsa, "Only `* Security` lines cite an advisory: #{line.strip}") if group && group != "Security"
+  end
+  cited.uniq!
+
+  # Link definitions: one block, new ones directly above the existing ones, in section order.
+  defs = history.lines(chomp: true).select { |l| l.start_with?("[#") }
+  old_defs = (git.("show", "#{base}:History.md") || "").lines(chomp: true).select { |l| l.start_with?("[#") }
+  new_defs = defs - old_defs
+  check.("History.md", defs.first(new_defs.size) == new_defs, "New link definitions go directly above the existing ones")
+  new_numbers = new_defs.map { |l| l[/\A\[#(\d+)\]/, 1] }
+  check.("History.md", new_numbers == cited & new_numbers, "New link definitions #{new_numbers.inspect} must be in the order the section cites them: #{(cited & new_numbers).inspect}")
+  main = %w[origin/main main HEAD].find { |ref| git.("rev-parse", "--verify", "--quiet", ref) }
+  new_defs.each do |line|
+    match = line.match(LINK_DEF)
+    check.("History.md", match, "Malformed link definition (want `[#N]:https://github.com/puma/puma/pull/N     \"PR by Author, merged YYYY-MM-DD\"`): #{line}")
+    next unless match
+    # Author and merge date come from the PR's commit on main.
+    found = git.("log", "-1", "--format=%an\t%cs", "--grep=(##{match[1]})$", main).to_s.strip
+    next if found.empty?
+    author, date = found.split("\t")
+    check.("History.md", [match[2], match[3]] == [author, date], "[##{match[1]}] is by #{author}, merged #{date}, not #{match[2]}, #{match[3]}")
+  end
+
+  # Coverage: PRs that only touch tests, CI or docs are not cited.
+  if (previous = git.("describe", "--tags", "--abbrev=0", "--match", "v*", base)&.strip)
+    shipped = ->(*paths) { git.("log", "--no-merges", "--format=%s", "#{previous}..HEAD", "--", *paths).to_s.scan(/\(#(\d+)\)$/).flatten }
+    code = shipped.("lib", "ext", "bin")
+    missing = code - cited
+    # Not an error: a fix that a stable release already shipped is rightly left out.
+    warn "release-check: changed lib/, ext/ or bin/ since #{previous} but not cited: #{missing.map { |n| "##{n}" }.join(", ")}. Cite each one, unless an earlier release already shipped it." if missing.any?
+    extra = (cited & shipped.(".")) - code
+    check.("History.md", extra.empty?, "Cited PRs that only touch tests, CI or docs: #{extra.map { |n| "##{n}" }.join(", ")}")
+  else
+    warn "release-check: no release tag reachable from #{base}; skipping the PR coverage check"
+  end
+end
+
+# The release commit: one commit titled `Release vX.Y.Z` that changes only the release files.
+subjects = git.("log", "--no-merges", "--format=%H %s", "#{base}..HEAD")
+if subjects
+  release_commits = subjects.lines(chomp: true).select { |l| l.split(" ", 2).last == "Release v#{version}" }
+  check.("lib/puma/const.rb", release_commits.size == 1, "Expected exactly one commit titled `Release v#{version}` in #{base}..HEAD, found #{release_commits.size}")
+  if release_commits.size == 1
+    allowed = ["lib/puma/const.rb", "History.md"]
+    allowed += ["governance/SECURITY.md", "docs/upgrading/#{major}.0-Upgrade.md"] if major_release
+    touched = git.("show", "--no-ext-diff", "--name-only", "--format=", release_commits[0].split.first).to_s.lines(chomp: true)
+    check.("lib/puma/const.rb", (touched - allowed).empty?, "The release commit changes only #{allowed.join(", ")}, not #{(touched - allowed).join(", ")}")
+  end
 end
 
 if major_release

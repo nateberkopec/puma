@@ -1,0 +1,46 @@
+#!/usr/bin/env ruby
+# Applies the release perf rules to an A/B macrobenchmark report
+# (`ruby benchmarks/ab_macro.rb --base <previous tag> --markdown REPORT.md`, or
+# the job summary of the Benchmark workflow saved to a file).
+#
+#   perf-gate REPORT.md
+#
+# Fails when any metric is 25% or more worse than the previous release: that
+# blocks the release. Prints each metric that is more than 25% better: those
+# go in the release notes with the workload and delta. Rows marked † are
+# diagnostic only and are skipped.
+Encoding.default_external = Encoding::UTF_8
+
+LIMIT = 25.0
+
+path = ARGV[0]
+unless path && path != "--help"
+  puts File.read(__FILE__)[/\A#!.*?\n((?:#.*\n)+)/, 1].gsub(/^# ?/, "")
+  exit(path ? 0 : 1)
+end
+
+rows = File.readlines(path, chomp: true).grep(/\A\|/).map { |l| l.split("|").map(&:strip).drop(1) }
+rows = rows.reject { |cells| cells[0] == "Workload" || cells[0].start_with?(":-") }
+abort "#{path}: no benchmark rows found" if rows.empty?
+
+blockers = []
+callouts = []
+rows.each do |cells|
+  name = cells[0]
+  next if name.include?("†")
+
+  { "RPS" => [cells[3], 1], "P99" => [cells[8], -1] }.each do |metric, (cell, better)|
+    pct = cell.to_s[/[+-]?\d+(?:\.\d+)?(?=%)/]&.to_f or abort "#{path}: no #{metric} delta for #{name}"
+    gain = pct * better
+    blockers << "#{name}: #{metric} #{format("%+.1f%%", pct)}" if gain <= -LIMIT
+    callouts << "#{name}: #{metric} #{format("%+.1f%%", pct)}" if gain > LIMIT
+  end
+end
+
+callouts.each { |c| puts "RELEASE NOTES: #{c}" }
+blockers.each { |b| puts "BLOCKER: #{b}" }
+if blockers.any?
+  puts "A metric is #{LIMIT.to_i}% or more worse than the previous release. Stop the release and tell the maintainer."
+  exit 1
+end
+puts "perf gate passes (#{rows.size} workloads)"

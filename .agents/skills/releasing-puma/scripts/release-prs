@@ -1,0 +1,34 @@
+#!/usr/bin/env ruby
+Encoding.default_external = Encoding::UTF_8
+# Lists what a release's History.md section must cover: every commit in
+# BASE..HEAD (default HEAD) that changed app or library code (lib/, ext/, bin/),
+# newest first, as ready-to-paste History.md link definitions on stdout
+# (subjects go to stderr).
+# Commits that only touch tests, CI or docs are left out.
+require "open3"
+
+SHIPPED_CODE = %w[lib ext bin].freeze
+
+if ARGV.include?("--help") || ARGV.empty?
+  puts "usage: release-prs PREVIOUS_RELEASE_REF [HEAD_REF]"
+  puts File.read(__FILE__)[/\A#!.*?\n((?:#.*\n)+)/, 1].gsub(/^# ?/, "")
+  exit(ARGV.empty? ? 1 : 0)
+end
+
+base, head = ARGV
+head ||= "HEAD"
+log, status = Open3.capture2("git", "log", "--no-merges", "--format=%H%x09%an%x09%cs%x09%s", "#{base}..#{head}", "--", *SHIPPED_CODE)
+abort "git log #{base}..#{head} failed" unless status.success?
+
+warn "Cite each of these in the new History.md section, unless an earlier release already shipped it:"
+log.each_line(chomp: true) do |line|
+  sha, author, date, subject = line.split("\t", 4)
+  next if subject.match?(/\ARelease v\d/)
+  pr = subject[/\(#(\d+)\)\z/, 1]
+  if pr
+    warn "##{pr} #{subject.sub(/\s*\(#\d+\)\z/, "")}"
+    puts %([##{pr}]:https://github.com/puma/puma/pull/#{pr}     "PR by #{author}, merged #{date}")
+  else
+    warn "no PR number in subject: #{sha[0, 10]} #{subject}"
+  end
+end

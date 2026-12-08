@@ -1,0 +1,89 @@
+#!/usr/bin/env ruby
+# Checks the text of a GitHub write before a maintainer sees it.
+#
+#   publish-lint advisory FILE     a security advisory draft
+#   publish-lint public-bug FILE   a public issue for an out-of-scope bug
+#
+# An advisory draft is Markdown: `# <title>`, optional `Affected versions:`,
+# `CVSS:` and `CWE:` lines, then `### Impact`, `### Patches`, `### Workarounds`,
+# `### Possible breakage` (optional), `### References`, `### Acknowledgements`.
+Encoding.default_external = Encoding::UTF_8
+
+SECTIONS = ["Impact", "Patches", "Workarounds", "Possible breakage", "References", "Acknowledgements"].freeze
+OPTIONAL_SECTIONS = ["Possible breakage"].freeze
+HYPE = /critical flaw|devastating|catastrophic|severe flaw|dangerous flaw|trivially exploit/i
+# A public bug must not point at a vulnerability, a report or this triage.
+SECURITY_WORDS = /secur|vulnerab|advisor|GHSA|CVE-|CWE|CVSS|exploit|attack|reporter|triage|malicious|threat model/i
+
+def advisory(text)
+  errors = []
+  title = text[/\A# (.+)$/, 1]
+  if title.nil?
+    errors << "First line must be `# <title>`"
+  else
+    errors << "Title: leave out \"Puma\"; the package field names it" if title.match?(/\bpuma\b/i)
+    errors << "Title: say what the component does wrong, not just a vulnerability class" if title.match?(/vulnerability\z/i)
+    words = title.gsub(/`[^`]*`/, "").split.drop(1)
+    capitalized = words.grep(/\A[A-Z][a-z]+\z/)
+    errors << "Title: use sentence case" if words.size > 2 && capitalized.size * 2 > words.size
+  end
+
+  found = text.scan(/^### (.+?)\s*$/).flatten
+  errors << "Unknown sections: #{(found - SECTIONS).join(", ")}" unless (found - SECTIONS).empty?
+  errors << "Missing sections: #{(SECTIONS - OPTIONAL_SECTIONS - found).join(", ")}" unless (SECTIONS - OPTIONAL_SECTIONS - found).empty?
+  errors << "Sections must be in the order #{(SECTIONS & found).join(", ")}" unless (found & SECTIONS) == (SECTIONS & found)
+
+  body = ->(name) { text[/^### #{name}\s*\n(.*?)(?=^### |\z)/m, 1].to_s }
+  impact = body.("Impact")
+  unless impact.empty?
+    lede = impact[/\A(.*?)(?=<details>|^####|\z)/m, 1].to_s.strip
+    errors << "Impact: open with a visible lede of at most two paragraphs" if lede.empty? || lede.split(/\n\s*\n/).size > 2
+    if impact.include?("<details>")
+      errors << "Impact: `<summary>` must be followed by a blank line, or GitHub won't render the Markdown" unless impact.match?(/<details>\s*\n<summary>[^\n]*<\/summary>\n\n/)
+      errors << "Impact: leave a blank line before `</details>`" unless impact.match?(/\n\n<\/details>/)
+    else
+      errors << "Impact: put the mechanism and example request in a `<details>` block"
+    end
+    config = impact.index(/^#### What configurations are affected\s*$/)
+    errors << "Impact: needs a `#### What configurations are affected` heading" unless config
+    errors << "Impact: `#### What configurations are affected` goes after the `<details>` block" if config && impact.index("</details>").to_i > config
+    errors << "Impact: say plainly whether the default config is affected" if config && !impact[config..].match?(/default/i)
+  end
+  errors << "Patches: name the patched versions" unless body.("Patches").match?(/\d+\.\d+\.\d+/) || !found.include?("Patches")
+  errors << "Workarounds: give config changes, or write \"No known workarounds.\"" if found.include?("Workarounds") && body.("Workarounds").strip.empty?
+  errors << "Acknowledgements: credit by GitHub handle" if found.include?("Acknowledgements") && !body.("Acknowledgements").match?(/@[\w-]+/)
+
+  if (versions = text[/^Affected versions:\s*(.+)$/, 1])
+    errors << "Affected versions: use the patched version of each supported major as the bound, as in `<7.2.1, <8.0.2`" unless versions.delete("`").strip.match?(/\A<\s?\d+\.\d+\.\d+(,\s*<\s?\d+\.\d+\.\d+)*\z/)
+  end
+  if (cvss = text[/^CVSS:\s*(.+)$/, 1])
+    errors << "CVSS: use a 4.0 vector" unless cvss.include?("CVSS:4.0/")
+  end
+  if (cwe = text[/^CWE:\s*(.+)$/, 1])
+    errors << "CWE: name it as CWE-NNN" unless cwe.match?(/CWE-\d+/)
+  end
+  errors << "Tone: drop marketing words (#{text[HYPE]})" if text.match?(HYPE)
+  errors
+end
+
+def public_bug(text)
+  errors = []
+  text.each_line.with_index(1) do |line, number|
+    errors << "line #{number}: \"#{line[SECURITY_WORDS]}\" points at security, a report or this triage" if line.match?(SECURITY_WORDS)
+  end
+  errors << "Include a reproduction script in a code block" unless text.match?(/^```/)
+  errors << "Say what you expected to happen" unless text.match?(/expect/i)
+  errors << "Name the affected versions" unless text.match?(/\d+\.\d+/)
+  errors
+end
+
+kind, path = ARGV
+checks = { "advisory" => method(:advisory), "public-bug" => method(:public_bug) }
+unless checks.key?(kind) && path
+  puts File.read(__FILE__)[/\A#!.*?\n((?:#.*\n)+)/, 1].gsub(/^# ?/, "")
+  exit(ARGV.include?("--help") ? 0 : 1)
+end
+errors = checks.fetch(kind).(File.read(path))
+errors.each { |e| puts "#{path}: #{e}" }
+exit 1 unless errors.empty?
+puts "#{path}: ok"
