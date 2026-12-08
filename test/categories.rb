@@ -44,7 +44,7 @@ module PumaTestCategories
   end
 
   def integration_source?(path)
-    source = File.read(path)
+    source = File.read(path, encoding: "UTF-8")
     source.match?(/require_relative\s+["']helpers\/integration["']/) ||
       source.match?(/<\s*TestIntegration\b/)
   end
